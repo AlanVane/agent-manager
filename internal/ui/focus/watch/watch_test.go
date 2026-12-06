@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/YoanWai/agent-manager/internal/testenv"
@@ -81,6 +82,28 @@ func TestFocusWatchEchoesAQuietPaneAtOnce(t *testing.T) {
 	if fastest >= frameBudget {
 		t.Fatalf("echo came %v after the invisible update's frame, want under the %v frame budget", fastest, frameBudget)
 	}
+}
+
+// The loop alone, on a virtual clock: an unchanged write's frame does not
+// hold the echo that follows it past one capture gap.
+func TestFocusWatchLoopEchoesAfterAnUnchangedWriteWithinACaptureGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop := startCaptureLoop(t)
+		defer loop.close()
+		synctest.Sleep(2 * frameBudget)
+		loop.output("seed")
+		loop.output("<a>")
+		loop.wantFrames(2)
+		time.Sleep(captureGap - time.Nanosecond)
+		synctest.Wait()
+		loop.wantFrames(2)
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		loop.wantFrames(3)
+		if got := loop.frames()[2]; got.preview != "<a>" || got.at.Sub(loop.frames()[1].at) != captureGap {
+			t.Fatalf("echo after invisible update = %+v", got)
+		}
+	})
 }
 
 // A focused pane streams at the frame budget; one only previewed beside the
@@ -298,6 +321,95 @@ func TestFocusWatchEchoesRepeatedInputBeforeTheFrameBudget(t *testing.T) {
 	}
 }
 
+// The loop alone, on a virtual clock: after input, the echo's frame comes
+// one capture gap after the frame before it, with or without a stream
+// changing the pane.
+func TestFocusWatchLoopEchoesRepeatedInputWithinACaptureGap(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				loop := startCaptureLoop(t)
+				defer loop.close()
+				for attempt := range 12 {
+					synctest.Sleep(2 * frameBudget)
+					if stream {
+						loop.output(fmt.Sprintf("stream%d", attempt))
+					}
+					loop.watch.InputSent(captureLoopFocusID)
+					synctest.Wait()
+					count := len(loop.frames())
+					loop.output(loop.currentPane())
+					if stream {
+						time.Sleep(captureGap - time.Nanosecond)
+						synctest.Wait()
+						loop.wantFrames(count)
+						time.Sleep(time.Nanosecond)
+						synctest.Wait()
+					}
+					loop.wantFrames(count + 1)
+					unchanged := loop.frames()[count]
+					token := fmt.Sprintf("<%d>", attempt)
+					loop.output(token)
+					time.Sleep(captureGap - time.Nanosecond)
+					synctest.Wait()
+					loop.wantFrames(count + 1)
+					time.Sleep(time.Nanosecond)
+					synctest.Wait()
+					loop.wantFrames(count + 2)
+					got := loop.frames()[count+1]
+					if got.preview != token || got.at.Sub(unchanged.at) != captureGap {
+						t.Fatalf("echo %d = %+v after %+v", attempt, got, unchanged)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestFocusWatchIgnoresInputForOtherPanesAndPolledMode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		id     string
+		polled bool
+	}{
+		{name: "other pane", id: "other"},
+		{name: "polled", id: captureLoopFocusID, polled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				loop := startCaptureLoop(t)
+				defer loop.close()
+				loop.watch.polled = tc.polled
+				synctest.Sleep(frameBudget)
+				loop.output("stream")
+				loop.wantFrames(2)
+				loop.watch.InputSent(tc.id)
+				synctest.Wait()
+				loop.output("next")
+				synctest.Sleep(frameBudget - time.Nanosecond)
+				loop.wantFrames(2)
+				synctest.Sleep(time.Nanosecond)
+				loop.wantFrames(3)
+			})
+		})
+	}
+}
+
+func TestFocusWatchForwardsInputAndCapturesReplyDuringOutput(t *testing.T) {
+	driver, id, arrivals, watch := startFocusArrivalWatch(t)
+	waitFocusArrival(t, arrivals, "")
+	if err := driver.SendText(id, `stty -echo; (i=1; while [ "$i" -le 20 ]; do printf '%s-stream-%s\n' "$((6*7))" "$i"; i=$((i+1)); sleep 0.1; done) & `+
+		`IFS= read -r key; printf '%s-reply-%s\n' "$((6*7))" "$key"; wait`); err != nil {
+		t.Fatal(err)
+	}
+	waitFocusArrival(t, arrivals, "42-stream-1")
+	if available, err := watch.Forward("send-keys -t " + tmux.PaneTarget(id) + " -- a Enter"); !available || err != nil {
+		t.Fatalf("forwarded key = available %v, err %v", available, err)
+	}
+	watch.InputSent(id)
+	waitFocusArrival(t, arrivals, "42-reply-a")
+}
+
 func TestFocusWatchWaitsForPaneOutputAfterInput(t *testing.T) {
 	driver, id, arrivals, watch := startFocusArrivalWatch(t)
 	if err := driver.SendText(id, `stty -echo; echo $((6*7))ready; exec sleep 10`); err != nil {
@@ -320,55 +432,38 @@ func TestFocusWatchWaitsForPaneOutputAfterInput(t *testing.T) {
 }
 
 func TestFocusWatchBoundsInputCapturesAndRestoresTheStreamBudget(t *testing.T) {
-	driver, id, arrivals, watch := startFocusArrivalWatch(t)
-	if err := driver.SendText(id, "for i in $(seq 1 800); do echo line$i; sleep 0.004; done"); err != nil {
-		t.Fatal(err)
-	}
-	waitFocusArrival(t, arrivals, "line1")
-	inputDone := make(chan struct{})
-	go func() {
-		defer close(inputDone)
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-		until := time.After(500 * time.Millisecond)
-		for {
-			select {
-			case <-ticker.C:
-				watch.InputSent(id)
-			case <-until:
-				return
+	synctest.Test(t, func(t *testing.T) {
+		loop := startCaptureLoop(t)
+		defer loop.close()
+		for tick := range 500 {
+			loop.watch.InputSent(captureLoopFocusID)
+			synctest.Wait()
+			loop.output(fmt.Sprintf("line%d", tick))
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+		}
+		loop.wantFrames(1 + 500/int(captureGap/time.Millisecond))
+		for index := 1; index < len(loop.frames()); index++ {
+			if gap := loop.frames()[index].at.Sub(loop.frames()[index-1].at); gap != captureGap {
+				t.Fatalf("input capture gap = %v, want %v", gap, captureGap)
 			}
 		}
-	}()
-	var stamps []time.Time
-	for collecting := true; collecting; {
-		select {
-		case got := <-arrivals:
-			stamps = append(stamps, got.at)
-		case <-inputDone:
-			collecting = false
+		time.Sleep(2 * frameBudget)
+		synctest.Wait()
+		loop.output("stream")
+		for index := range 5 {
+			previous := loop.frames()[len(loop.frames())-1]
+			loop.output(fmt.Sprintf("next%d", index))
+			count := len(loop.frames())
+			synctest.Sleep(frameBudget - time.Nanosecond)
+			loop.wantFrames(count)
+			synctest.Sleep(time.Nanosecond)
+			loop.wantFrames(count + 1)
+			if gap := loop.frames()[count].at.Sub(previous.at); gap != frameBudget {
+				t.Fatalf("stream capture gap = %v, want %v", gap, frameBudget)
+			}
 		}
-	}
-	if len(stamps) < 10 {
-		t.Fatalf("input produced %d previews, want at least 10", len(stamps))
-	}
-	for i := 1; i < len(stamps); i++ {
-		if gap := stamps[i].Sub(stamps[i-1]); gap < captureGap {
-			t.Fatalf("input captures came %v apart, want at least %v", gap, captureGap)
-		}
-	}
-	time.Sleep(3 * frameBudget)
-	for len(arrivals) > 0 {
-		<-arrivals
-	}
-	previous := waitFocusArrival(t, arrivals, "line")
-	for range 5 {
-		got := waitFocusArrival(t, arrivals, "line")
-		if gap := got.at.Sub(previous.at); gap < frameBudget {
-			t.Fatalf("stream captures after input came %v apart, want at least %v", gap, frameBudget)
-		}
-		previous = got
-	}
+	})
 }
 
 // heldEchoPane writes an invisible update for each key, as Codex, Muse and
